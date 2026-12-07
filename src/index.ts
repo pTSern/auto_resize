@@ -42,6 +42,170 @@ export function getFractionLabel(w: number, h: number): string {
 }
 
 /**
+ * Escapes RegExp metacharacters in a user-provided literal string.
+ */
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Resolves and canonicalizes a file path for reliable equality checks (case-insensitive on Windows).
+ */
+export function normalizePathForCompare(filePath: string): string {
+  let candidate = path.resolve(filePath);
+  try {
+    candidate = fs.realpathSync.native(candidate);
+  } catch {
+    const segments: string[] = [];
+    let current = candidate;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      segments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = fs.realpathSync.native(current);
+        candidate = path.join(realAncestor, ...segments);
+        break;
+      } catch {
+        // Keep walking up until an existing ancestor is found
+      }
+    }
+  }
+  const normalized = candidate.replace(/\\/g, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Checks whether two paths refer to the same file on disk.
+ */
+export function isSameFilePath(pathA: string, pathB: string): boolean {
+  return normalizePathForCompare(pathA) === normalizePathForCompare(pathB);
+}
+
+export interface BuildOutputPathParams {
+  inputPath: string;
+  targetDir: string;
+  width: number;
+  height: number;
+  replacer: string;
+  shouldRename: boolean;
+  isDuplicatedFraction: boolean;
+  currentDate?: string;
+  gameName?: string;
+  owner?: string;
+  reservedPaths?: Set<string>;
+}
+
+/**
+ * Builds a collision-free output path so FFmpeg never writes to the input file or clobbers batch outputs.
+ */
+export function buildSafeOutputPath(params: BuildOutputPathParams): string {
+  const {
+    inputPath,
+    targetDir,
+    width,
+    height,
+    replacer,
+    shouldRename,
+    isDuplicatedFraction,
+    currentDate = '',
+    gameName = '',
+    owner = '',
+    reservedPaths
+  } = params;
+
+  const ext = path.extname(inputPath);
+  const base = path.basename(inputPath, ext);
+  const frac = getFractionLabel(width, height);
+  const resSuffix = `${width}x${height}`;
+  const trimmedReplacer = (replacer || '').trim();
+
+  let stem: string;
+  let hasResSuffix = false;
+
+  if (shouldRename) {
+    const sameAsReplacer =
+      trimmedReplacer.length > 0 &&
+      frac.toLowerCase() === trimmedReplacer.toLowerCase();
+    if (isDuplicatedFraction || sameAsReplacer) {
+      stem = `${currentDate}_${gameName}_${owner}_${frac}_${base}_${resSuffix}`;
+      hasResSuffix = true;
+    } else {
+      stem = `${currentDate}_${gameName}_${owner}_${frac}_${base}`;
+    }
+  } else {
+    const regex =
+      trimmedReplacer.length > 0
+        ? new RegExp(escapeRegExp(trimmedReplacer), 'gi')
+        : null;
+
+    if (regex && base.search(regex) !== -1) {
+      const tempName = base.replace(regex, () => frac);
+      if (isDuplicatedFraction) {
+        stem = `${tempName}_${resSuffix}`;
+        hasResSuffix = true;
+      } else {
+        stem = tempName;
+      }
+    } else {
+      if (isDuplicatedFraction) {
+        stem = `${base}_${frac}_${resSuffix}`;
+        hasResSuffix = true;
+      } else {
+        stem = `${base}_${frac}`;
+      }
+    }
+  }
+
+  const toCandidatePath = (candidateStem: string): string =>
+    path.join(targetDir, `${candidateStem}${ext}`).replace(/\\/g, '/');
+
+  const hasCollision = (candidatePath: string): boolean => {
+    if (isSameFilePath(candidatePath, inputPath)) {
+      return true;
+    }
+    if (reservedPaths && reservedPaths.has(normalizePathForCompare(candidatePath))) {
+      return true;
+    }
+    return false;
+  };
+
+  let candidatePath = toCandidatePath(stem);
+
+  if (
+    hasCollision(candidatePath) &&
+    !hasResSuffix &&
+    !stem.toLowerCase().endsWith(`_${resSuffix.toLowerCase()}`)
+  ) {
+    stem = `${stem}_${resSuffix}`;
+    candidatePath = toCandidatePath(stem);
+  }
+
+  if (hasCollision(candidatePath)) {
+    const resizedBase = stem.toLowerCase().endsWith('_resized')
+      ? stem
+      : `${stem}_resized`;
+    let finalStem = resizedBase;
+    let counter = 2;
+    candidatePath = toCandidatePath(finalStem);
+    while (hasCollision(candidatePath)) {
+      finalStem = `${resizedBase}_${counter}`;
+      candidatePath = toCandidatePath(finalStem);
+      counter++;
+    }
+  }
+
+  if (reservedPaths) {
+    reservedPaths.add(normalizePathForCompare(candidatePath));
+  }
+
+  return candidatePath;
+}
+
+/**
  * Loads the global configurations from ~/.auto_resize_config.json
  */
 export function loadGlobalConfig(): LoadedConfig {
@@ -189,6 +353,11 @@ export async function resizeVideo(
 ): Promise<void> {
   const inputPath = options.inputPath.replace(/\\/g, '/');
   const outputPath = options.outputPath.replace(/\\/g, '/');
+  if (isSameFilePath(inputPath, outputPath)) {
+    throw new Error(
+      `Output path cannot be the same as input file (FFmpeg cannot edit in-place): ${outputPath}`
+    );
+  }
   const metadata = await getVideoMetadata(inputPath);
   const target = calculateTargetDimensions({ ...options, inputPath, outputPath }, metadata);
 

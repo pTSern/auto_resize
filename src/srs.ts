@@ -6,7 +6,17 @@ import fs from 'fs';
 import readline from 'readline';
 import chalk from 'chalk';
 import ora from 'ora';
-import { resizeVideo, getVideoMetadata, calculateTargetDimensions, loadGlobalConfig, getFractionLabel, CONFIG_PATH } from './index.js';
+import {
+  resizeVideo,
+  getVideoMetadata,
+  calculateTargetDimensions,
+  loadGlobalConfig,
+  getFractionLabel,
+  buildSafeOutputPath,
+  isSameFilePath,
+  normalizePathForCompare,
+  CONFIG_PATH
+} from './index.js';
 import { ResizeOptions } from './types.js';
 
 // Open native WinForms File selector dialog allowing multi-file selection
@@ -416,6 +426,9 @@ async function main() {
 
   let successCount = 0;
   let failCount = 0;
+  const reservedPaths = new Set<string>(
+    files.map(f => normalizePathForCompare(f))
+  );
 
   for (let i = 0; i < files.length; i++) {
     const filePath = files[i];
@@ -438,44 +451,33 @@ async function main() {
       const clonedName = `${currentDate}_${gameName}_${owner}_${replacer}_${base}${ext}`;
       const clonedPath = path.join(path.dirname(filePath), clonedName).replace(/\\/g, '/');
 
-      try {
-        fs.copyFileSync(filePath, clonedPath);
-        console.log(chalk.green(`  [OK] Đã sao chép file gốc sang: ${clonedName}`));
-      } catch (err: any) {
-        console.error(chalk.red(`  [Lỗi] Không thể sao chép file gốc: ${err.message}`));
+      if (!isSameFilePath(filePath, clonedPath)) {
+        try {
+          fs.copyFileSync(filePath, clonedPath);
+          reservedPaths.add(normalizePathForCompare(clonedPath));
+          console.log(chalk.green(`  [OK] Đã sao chép file gốc sang: ${clonedName}`));
+        } catch (err: any) {
+          console.error(chalk.red(`  [Lỗi] Không thể sao chép file gốc: ${err.message}`));
+        }
       }
     }
 
     for (const target of targets) {
-      const ext = path.extname(filePath);
-      const base = path.basename(filePath, ext);
       const frac = getFractionLabel(target.w, target.h);
-      const isDuplicated = fractionCounts[frac] > 1;
-      
-      let outName: string;
-      if (shouldRename) {
-        outName = `${currentDate}_${gameName}_${owner}_${frac}_${base}${ext}`;
-      } else {
-        // Smart Naming Logic (When shouldRename is false)
-        const regex = new RegExp(replacer, 'gi');
-        if (regex.test(base)) {
-          let tempName = base.replace(regex, frac);
-          if (isDuplicated) {
-            outName = `${tempName}_${target.w}x${target.h}${ext}`;
-          } else {
-            outName = `${tempName}${ext}`;
-          }
-        } else {
-          if (isDuplicated) {
-            outName = `${base}_${frac}_${target.w}x${target.h}${ext}`;
-          } else {
-            outName = `${base}_${frac}${ext}`;
-          }
-        }
-      }
-
-      // Save output video in the same directory as its original source file
-      const outPath = path.join(path.dirname(filePath), outName).replace(/\\/g, '/');
+      const isDuplicatedFraction = (fractionCounts[frac] || 0) > 1;
+      const outPath = buildSafeOutputPath({
+        inputPath: filePath,
+        targetDir: path.dirname(filePath),
+        width: target.w,
+        height: target.h,
+        replacer,
+        shouldRename,
+        isDuplicatedFraction,
+        currentDate,
+        gameName,
+        owner,
+        reservedPaths
+      });
 
       const jobOpts: ResizeOptions = {
         inputPath: filePath,
@@ -489,7 +491,7 @@ async function main() {
       };
 
       const targetDim = calculateTargetDimensions(jobOpts, metadata);
-      console.log(chalk.cyan(`  -> Kích thước ${frac} (${targetDim.width}x${targetDim.height})`));
+      console.log(chalk.cyan(`  -> Kích thước ${frac} (${targetDim.width}x${targetDim.height}) => ${path.basename(outPath)}`));
 
       const spinner = ora(`  Đang render... 0%`).start();
       const startTime = Date.now();

@@ -7,7 +7,16 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import readline from 'readline';
-import { resizeVideo, getVideoMetadata, calculateTargetDimensions, loadGlobalConfig, getFractionLabel } from './index.js';
+import {
+  resizeVideo,
+  getVideoMetadata,
+  calculateTargetDimensions,
+  loadGlobalConfig,
+  getFractionLabel,
+  buildSafeOutputPath,
+  isSameFilePath,
+  normalizePathForCompare
+} from './index.js';
 import { ResizeOptions } from './types.js';
 import { printGuide } from './rsh.js';
 
@@ -57,6 +66,35 @@ function findMp4Files(dirPath: string): string[] {
   } catch (err) {
     return [];
   }
+}
+
+/**
+ * Resolves output directory from optional `--output` parameter or falls back to the input file's directory.
+ */
+function resolveTargetDir(filePath: string, outputOption?: string): string {
+  let targetDir = path.dirname(filePath);
+  if (!outputOption) {
+    return targetDir;
+  }
+
+  const resolvedOut = path.resolve(outputOption);
+  try {
+    // If output parameter is a directory, place output files inside it
+    if (fs.existsSync(resolvedOut) && fs.statSync(resolvedOut).isDirectory()) {
+      targetDir = resolvedOut;
+    } else if (!fs.existsSync(resolvedOut)) {
+      // If it doesn't exist, create it as a folder if it doesn't have a file extension
+      if (!path.extname(resolvedOut)) {
+        fs.mkdirSync(resolvedOut, { recursive: true });
+        targetDir = resolvedOut;
+      } else {
+        // If it has a file extension, treat its directory parent as target folder
+        targetDir = path.dirname(resolvedOut);
+      }
+    }
+  } catch (err) {}
+
+  return targetDir;
 }
 
 const cli = cac('auto-resize');
@@ -280,6 +318,11 @@ cli
         fractionCounts[frac] = (fractionCounts[frac] || 0) + 1;
       }
 
+      // Track input and planned output paths to prevent in-place or cross-job collisions
+      const reservedPaths = new Set<string>(
+        filesToProcess.map(f => normalizePathForCompare(f))
+      );
+
       // 3. Configure jobs for each file
       for (const filePath of filesToProcess) {
         const originName = path.basename(filePath);
@@ -291,90 +334,43 @@ cli
           continue;
         }
 
-        // Helper to format output filepath based on the custom naming rule
+        const targetDir = resolveTargetDir(filePath, options.output);
+
+        // Helper to format output filepath safely without colliding with input or other jobs
         const buildOutputPath = (w: number, h: number): string => {
-          const ext = path.extname(filePath);
-          const base = path.basename(filePath, ext);
           const frac = getFractionLabel(w, h);
-          const isDuplicated = fractionCounts[frac] > 1;
-
-          let formattedName: string;
-          if (shouldRename) {
-            // Format: ddmmyy_%game_name%_%owner%_%the_target_size%_%origin_name%
-            formattedName = `${currentDate}_${gameName}_${owner}_${frac}_${base}${ext}`;
-          } else {
-            // Smart Naming Logic (When shouldRename is false)
-            const regex = new RegExp(replacer, 'gi');
-            if (regex.test(base)) {
-              let tempName = base.replace(regex, frac);
-              if (isDuplicated) {
-                formattedName = `${tempName}_${w}x${h}${ext}`;
-              } else {
-                formattedName = `${tempName}${ext}`;
-              }
-            } else {
-              if (isDuplicated) {
-                formattedName = `${base}_${frac}_${w}x${h}${ext}`;
-              } else {
-                formattedName = `${base}_${frac}${ext}`;
-              }
-            }
-          }
-          
-          let targetDir = path.dirname(filePath);
-
-          if (options.output) {
-            const resolvedOut = path.resolve(options.output);
-            try {
-              // If output parameter is a directory, place output files inside it
-              if (fs.existsSync(resolvedOut) && fs.statSync(resolvedOut).isDirectory()) {
-                targetDir = resolvedOut;
-              } else if (!fs.existsSync(resolvedOut)) {
-                // If it doesn't exist, create it as a folder if it doesn't have a file extension
-                if (!path.extname(resolvedOut)) {
-                  fs.mkdirSync(resolvedOut, { recursive: true });
-                  targetDir = resolvedOut;
-                } else {
-                  // If it has a file extension, treat its directory parent as target folder
-                  targetDir = path.dirname(resolvedOut);
-                }
-              }
-            } catch (err) {}
-          }
-
-          return path.join(targetDir, formattedName).replace(/\\/g, '/');
+          const isDuplicatedFraction =
+            !(customW && customH) && !options.ratio && (fractionCounts[frac] || 0) > 1;
+          return buildSafeOutputPath({
+            inputPath: filePath,
+            targetDir,
+            width: w,
+            height: h,
+            replacer,
+            shouldRename,
+            isDuplicatedFraction,
+            currentDate,
+            gameName,
+            owner,
+            reservedPaths
+          });
         };
 
         // Clone the original file if shouldRename is true
         if (shouldRename) {
           const ext = path.extname(filePath);
           const base = path.basename(filePath, ext);
-          let targetDir = path.dirname(filePath);
-
-          if (options.output) {
-            const resolvedOut = path.resolve(options.output);
-            try {
-              if (fs.existsSync(resolvedOut) && fs.statSync(resolvedOut).isDirectory()) {
-                targetDir = resolvedOut;
-              } else if (!fs.existsSync(resolvedOut)) {
-                if (!path.extname(resolvedOut)) {
-                  fs.mkdirSync(resolvedOut, { recursive: true });
-                  targetDir = resolvedOut;
-                } else {
-                  targetDir = path.dirname(resolvedOut);
-                }
-              }
-            } catch (err) {}
-          }
-
           const clonedName = `${currentDate}_${gameName}_${owner}_${replacer}_${base}${ext}`;
           const clonedPath = path.join(targetDir, clonedName).replace(/\\/g, '/');
 
-          try {
-            fs.copyFileSync(filePath, clonedPath);
-            console.log(chalk.green(`  [OK] Đã sao chép file gốc sang: ${clonedName}`));
-          } catch (err: any) {
-            console.error(chalk.red(`  [Lỗi] Không thể sao chép file gốc: ${err.message}`));
+          if (!isSameFilePath(filePath, clonedPath)) {
+            try {
+              fs.copyFileSync(filePath, clonedPath);
+              reservedPaths.add(normalizePathForCompare(clonedPath));
+              console.log(chalk.green(`  [OK] Đã sao chép file gốc sang: ${clonedName}`));
+            } catch (err: any) {
+              console.error(chalk.red(`  [Lỗi] Không thể sao chép file gốc: ${err.message}`));
+            }
           }
         }
 
