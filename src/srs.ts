@@ -13,6 +13,7 @@ import {
   loadGlobalConfig,
   getFractionLabel,
   buildSafeOutputPath,
+  shouldBatchUseResolutionSuffix,
   isSameFilePath,
   normalizePathForCompare,
   CONFIG_PATH
@@ -234,14 +235,7 @@ async function main() {
   console.log(chalk.cyan('----------------------------------------------------'));
 
   // Load configuration once
-  const { dimensions: configDims, replacer } = loadGlobalConfig();
-
-  // Determine duplicated fractions in global configuration
-  let fractionCounts: Record<string, number> = {};
-  for (const dim of configDims) {
-    const frac = getFractionLabel(dim.w, dim.h);
-    fractionCounts[frac] = (fractionCounts[frac] || 0) + 1;
-  }
+  const { replacer } = loadGlobalConfig();
 
   const renameAnswer = (await askQuestion(chalk.yellow('Có đặt lại tên không ( y/n ): '))).toLowerCase();
   
@@ -415,13 +409,6 @@ async function main() {
     process.exit(0);
   }
 
-  // Recalculate fractionCounts using the targets selected for this run
-  fractionCounts = {};
-  for (const t of targets) {
-    const frac = getFractionLabel(t.w, t.h);
-    fractionCounts[frac] = (fractionCounts[frac] || 0) + 1;
-  }
-
   console.log(chalk.cyan(`\nTiến hành resize ${files.length} video .mp4...\n`));
 
   let successCount = 0;
@@ -462,9 +449,21 @@ async function main() {
       }
     }
 
+    const useResolutionSuffix = shouldBatchUseResolutionSuffix({
+      inputPath: filePath,
+      targetDir: path.dirname(filePath),
+      targets: targets.map(t => ({ width: t.w, height: t.h })),
+      configDimensions: config.dimensions,
+      replacer,
+      shouldRename,
+      currentDate,
+      gameName,
+      owner,
+      preReservedPaths: reservedPaths
+    });
+
     for (const target of targets) {
       const frac = getFractionLabel(target.w, target.h);
-      const isDuplicatedFraction = (fractionCounts[frac] || 0) > 1;
       const outPath = buildSafeOutputPath({
         inputPath: filePath,
         targetDir: path.dirname(filePath),
@@ -472,7 +471,7 @@ async function main() {
         height: target.h,
         replacer,
         shouldRename,
-        isDuplicatedFraction,
+        isDuplicatedFraction: useResolutionSuffix,
         currentDate,
         gameName,
         owner,

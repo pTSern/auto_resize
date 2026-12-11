@@ -99,6 +99,189 @@ export interface BuildOutputPathParams {
   reservedPaths?: Set<string>;
 }
 
+export interface TargetDimensionSpec {
+  width: number;
+  height: number;
+}
+
+export interface BatchResolutionSuffixParams {
+  inputPath: string;
+  targetDir: string;
+  targets: TargetDimensionSpec[];
+  configDimensions: ConfigDimension[];
+  replacer: string;
+  shouldRename: boolean;
+  currentDate?: string;
+  gameName?: string;
+  owner?: string;
+  preReservedPaths?: Set<string>;
+}
+
+interface ComputedStem {
+  stem: string;
+  hasResSuffix: boolean;
+}
+
+function computeOutputStem(params: {
+  base: string;
+  width: number;
+  height: number;
+  replacer: string;
+  shouldRename: boolean;
+  isDuplicatedFraction: boolean;
+  currentDate: string;
+  gameName: string;
+  owner: string;
+}): ComputedStem {
+  const {
+    base,
+    width,
+    height,
+    replacer,
+    shouldRename,
+    isDuplicatedFraction,
+    currentDate,
+    gameName,
+    owner
+  } = params;
+
+  const frac = getFractionLabel(width, height);
+  const resSuffix = `${width}x${height}`;
+  const trimmedReplacer = (replacer || '').trim();
+
+  if (shouldRename) {
+    const sameAsReplacer =
+      trimmedReplacer.length > 0 &&
+      frac.toLowerCase() === trimmedReplacer.toLowerCase();
+    const renamedBase = `${currentDate}_${gameName}_${owner}_${frac}_${base}`;
+    if (isDuplicatedFraction || sameAsReplacer) {
+      if (renamedBase.toLowerCase().endsWith(`_${resSuffix.toLowerCase()}`)) {
+        return { stem: renamedBase, hasResSuffix: true };
+      }
+      return {
+        stem: `${renamedBase}_${resSuffix}`,
+        hasResSuffix: true
+      };
+    }
+    return {
+      stem: renamedBase,
+      hasResSuffix: false
+    };
+  }
+
+  const regex =
+    trimmedReplacer.length > 0
+      ? new RegExp(escapeRegExp(trimmedReplacer), 'gi')
+      : null;
+
+  if (regex && base.search(regex) !== -1) {
+    const tempName = base.replace(regex, () => frac);
+    if (isDuplicatedFraction) {
+      if (tempName.toLowerCase().endsWith(`_${resSuffix.toLowerCase()}`)) {
+        return { stem: tempName, hasResSuffix: true };
+      }
+      return { stem: `${tempName}_${resSuffix}`, hasResSuffix: true };
+    }
+    return { stem: tempName, hasResSuffix: false };
+  }
+
+  if (isDuplicatedFraction) {
+    const stemWithFrac = `${base}_${frac}`;
+    if (stemWithFrac.toLowerCase().endsWith(`_${resSuffix.toLowerCase()}`)) {
+      return { stem: stemWithFrac, hasResSuffix: true };
+    }
+    return { stem: `${stemWithFrac}_${resSuffix}`, hasResSuffix: true };
+  }
+  return { stem: `${base}_${frac}`, hasResSuffix: false };
+}
+
+/**
+ * Determines whether all targets in a file's batch should include the `_WxH` resolution suffix.
+ * Returns true if any target ratio has multiple distinct sizes across config + targets,
+ * or if any target without `_WxH` would collide with the input, a reserved path, or another target.
+ */
+export function shouldBatchUseResolutionSuffix(
+  params: BatchResolutionSuffixParams
+): boolean {
+  const {
+    inputPath,
+    targetDir,
+    targets,
+    configDimensions,
+    replacer,
+    shouldRename,
+    currentDate = '',
+    gameName = '',
+    owner = '',
+    preReservedPaths
+  } = params;
+
+  if (targets.length === 0) {
+    return false;
+  }
+
+  const distinctSizes = new Map<string, { w: number; h: number }>();
+  const targetFractions = new Set<string>(
+    targets.map(t => getFractionLabel(t.width, t.height))
+  );
+  for (const dim of configDimensions) {
+    if (dim.w <= 100 && dim.h <= 100 && targetFractions.has(getFractionLabel(dim.w, dim.h))) {
+      continue;
+    }
+    distinctSizes.set(`${dim.w}x${dim.h}`, { w: dim.w, h: dim.h });
+  }
+  for (const t of targets) {
+    distinctSizes.set(`${t.width}x${t.height}`, { w: t.width, h: t.height });
+  }
+
+  const mergedFractionCounts: Record<string, number> = {};
+  for (const dim of distinctSizes.values()) {
+    const frac = getFractionLabel(dim.w, dim.h);
+    mergedFractionCounts[frac] = (mergedFractionCounts[frac] || 0) + 1;
+  }
+
+  for (const t of targets) {
+    const frac = getFractionLabel(t.width, t.height);
+    if ((mergedFractionCounts[frac] || 0) > 1) {
+      return true;
+    }
+  }
+
+  const ext = path.extname(inputPath);
+  const base = path.basename(inputPath, ext);
+  const seenCandidates = new Set<string>();
+
+  for (const t of targets) {
+    const { stem, hasResSuffix } = computeOutputStem({
+      base,
+      width: t.width,
+      height: t.height,
+      replacer,
+      shouldRename,
+      isDuplicatedFraction: false,
+      currentDate,
+      gameName,
+      owner
+    });
+    if (hasResSuffix) {
+      return true;
+    }
+
+    const candidatePath = path.join(targetDir, `${stem}${ext}`).replace(/\\/g, '/');
+    const normalized = normalizePathForCompare(candidatePath);
+    if (
+      isSameFilePath(candidatePath, inputPath) ||
+      preReservedPaths?.has(normalized) ||
+      seenCandidates.has(normalized)
+    ) {
+      return true;
+    }
+    seenCandidates.add(normalized);
+  }
+
+  return false;
+}
+
 /**
  * Builds a collision-free output path so FFmpeg never writes to the input file or clobbers batch outputs.
  */
@@ -119,46 +302,19 @@ export function buildSafeOutputPath(params: BuildOutputPathParams): string {
 
   const ext = path.extname(inputPath);
   const base = path.basename(inputPath, ext);
-  const frac = getFractionLabel(width, height);
   const resSuffix = `${width}x${height}`;
-  const trimmedReplacer = (replacer || '').trim();
 
-  let stem: string;
-  let hasResSuffix = false;
-
-  if (shouldRename) {
-    const sameAsReplacer =
-      trimmedReplacer.length > 0 &&
-      frac.toLowerCase() === trimmedReplacer.toLowerCase();
-    if (isDuplicatedFraction || sameAsReplacer) {
-      stem = `${currentDate}_${gameName}_${owner}_${frac}_${base}_${resSuffix}`;
-      hasResSuffix = true;
-    } else {
-      stem = `${currentDate}_${gameName}_${owner}_${frac}_${base}`;
-    }
-  } else {
-    const regex =
-      trimmedReplacer.length > 0
-        ? new RegExp(escapeRegExp(trimmedReplacer), 'gi')
-        : null;
-
-    if (regex && base.search(regex) !== -1) {
-      const tempName = base.replace(regex, () => frac);
-      if (isDuplicatedFraction) {
-        stem = `${tempName}_${resSuffix}`;
-        hasResSuffix = true;
-      } else {
-        stem = tempName;
-      }
-    } else {
-      if (isDuplicatedFraction) {
-        stem = `${base}_${frac}_${resSuffix}`;
-        hasResSuffix = true;
-      } else {
-        stem = `${base}_${frac}`;
-      }
-    }
-  }
+  let { stem, hasResSuffix } = computeOutputStem({
+    base,
+    width,
+    height,
+    replacer,
+    shouldRename,
+    isDuplicatedFraction,
+    currentDate,
+    gameName,
+    owner
+  });
 
   const toCandidatePath = (candidateStem: string): string =>
     path.join(targetDir, `${candidateStem}${ext}`).replace(/\\/g, '/');

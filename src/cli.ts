@@ -12,8 +12,8 @@ import {
   getVideoMetadata,
   calculateTargetDimensions,
   loadGlobalConfig,
-  getFractionLabel,
   buildSafeOutputPath,
+  shouldBatchUseResolutionSuffix,
   isSameFilePath,
   normalizePathForCompare
 } from './index.js';
@@ -311,13 +311,6 @@ cli
       // Load configuration once
       const { dimensions: configDims, replacer } = loadGlobalConfig();
 
-      // Determine duplicated fractions in global configuration
-      const fractionCounts: Record<string, number> = {};
-      for (const dim of configDims) {
-        const frac = getFractionLabel(dim.w, dim.h);
-        fractionCounts[frac] = (fractionCounts[frac] || 0) + 1;
-      }
-
       // Track input and planned output paths to prevent in-place or cross-job collisions
       const reservedPaths = new Set<string>(
         filesToProcess.map(f => normalizePathForCompare(f))
@@ -335,26 +328,6 @@ cli
         }
 
         const targetDir = resolveTargetDir(filePath, options.output);
-
-        // Helper to format output filepath safely without colliding with input or other jobs
-        const buildOutputPath = (w: number, h: number): string => {
-          const frac = getFractionLabel(w, h);
-          const isDuplicatedFraction =
-            !(customW && customH) && !options.ratio && (fractionCounts[frac] || 0) > 1;
-          return buildSafeOutputPath({
-            inputPath: filePath,
-            targetDir,
-            width: w,
-            height: h,
-            replacer,
-            shouldRename,
-            isDuplicatedFraction,
-            currentDate,
-            gameName,
-            owner,
-            reservedPaths
-          });
-        };
 
         // Clone the original file if shouldRename is true
         if (shouldRename) {
@@ -374,70 +347,118 @@ cli
           }
         }
 
+        interface PlannedTarget {
+          width: number;
+          height: number;
+          jobOpts: ResizeOptions;
+          label: string;
+        }
+        const plannedTargets: PlannedTarget[] = [];
+
         if (customW && customH) {
-          // Custom dimensions conversion
-          const jobOpts: ResizeOptions = {
-            inputPath: filePath,
-            outputPath: buildOutputPath(customW, customH),
-            aspectRatio: 'custom',
+          plannedTargets.push({
             width: customW,
             height: customH,
-            blurOverrideType: finalBlurType,
-            blurOverrideParams: finalBlurParams,
-            blurOverrideExposure: finalExposure
-          };
-          jobs.push({ options: jobOpts, label: `${customW}x${customH} (custom)` });
+            jobOpts: {
+              inputPath: filePath,
+              outputPath: '',
+              aspectRatio: 'custom',
+              width: customW,
+              height: customH,
+              blurOverrideType: finalBlurType,
+              blurOverrideParams: finalBlurParams,
+              blurOverrideExposure: finalExposure
+            },
+            label: `${customW}x${customH} (custom)`
+          });
         } else if (options.ratio) {
-          // Specific aspect ratio conversion
           const ratio = options.ratio as '1:1' | '9:16' | '16:9';
           const jobOpts: ResizeOptions = {
             inputPath: filePath,
-            outputPath: '', // Temporarily empty, will fill below
+            outputPath: '',
             aspectRatio: ratio,
             blurOverrideType: finalBlurType,
             blurOverrideParams: finalBlurParams,
             blurOverrideExposure: finalExposure
           };
           const targetDim = calculateTargetDimensions(jobOpts, metadata);
-          jobOpts.outputPath = buildOutputPath(targetDim.width, targetDim.height);
-          jobs.push({ options: jobOpts, label: `${targetDim.width}x${targetDim.height} (${ratio})` });
+          plannedTargets.push({
+            width: targetDim.width,
+            height: targetDim.height,
+            jobOpts,
+            label: `${targetDim.width}x${targetDim.height} (${ratio})`
+          });
         } else {
           // Default: Generate all targets loaded from global config
           for (const dim of configDims) {
             const w = dim.w;
             const h = dim.h;
-            
-            let jobOpts: ResizeOptions;
-            let label: string;
 
             if (w <= 100 && h <= 100) {
               const ratio = `${w}:${h}` as '1:1' | '9:16' | '16:9';
-              jobOpts = {
+              const jobOpts: ResizeOptions = {
                 inputPath: filePath,
-                outputPath: '', // Will fill below
+                outputPath: '',
                 aspectRatio: ratio,
                 blurOverrideType: finalBlurType,
                 blurOverrideParams: finalBlurParams,
                 blurOverrideExposure: finalExposure
               };
               const targetDim = calculateTargetDimensions(jobOpts, metadata);
-              jobOpts.outputPath = buildOutputPath(targetDim.width, targetDim.height);
-              label = `${targetDim.width}x${targetDim.height} (${ratio})`;
+              plannedTargets.push({
+                width: targetDim.width,
+                height: targetDim.height,
+                jobOpts,
+                label: `${targetDim.width}x${targetDim.height} (${ratio})`
+              });
             } else {
-              jobOpts = {
-                inputPath: filePath,
-                outputPath: buildOutputPath(w, h),
-                aspectRatio: 'custom',
+              plannedTargets.push({
                 width: w,
                 height: h,
-                blurOverrideType: finalBlurType,
-                blurOverrideParams: finalBlurParams,
-                blurOverrideExposure: finalExposure
-              };
-              label = `${w}x${h} (custom)`;
+                jobOpts: {
+                  inputPath: filePath,
+                  outputPath: '',
+                  aspectRatio: 'custom',
+                  width: w,
+                  height: h,
+                  blurOverrideType: finalBlurType,
+                  blurOverrideParams: finalBlurParams,
+                  blurOverrideExposure: finalExposure
+                },
+                label: `${w}x${h} (custom)`
+              });
             }
-            jobs.push({ options: jobOpts, label });
           }
+        }
+
+        const useResolutionSuffix = shouldBatchUseResolutionSuffix({
+          inputPath: filePath,
+          targetDir,
+          targets: plannedTargets.map(t => ({ width: t.width, height: t.height })),
+          configDimensions: configDims,
+          replacer,
+          shouldRename,
+          currentDate,
+          gameName,
+          owner,
+          preReservedPaths: reservedPaths
+        });
+
+        for (const planned of plannedTargets) {
+          planned.jobOpts.outputPath = buildSafeOutputPath({
+            inputPath: filePath,
+            targetDir,
+            width: planned.width,
+            height: planned.height,
+            replacer,
+            shouldRename,
+            isDuplicatedFraction: useResolutionSuffix,
+            currentDate,
+            gameName,
+            owner,
+            reservedPaths
+          });
+          jobs.push({ options: planned.jobOpts, label: planned.label });
         }
       }
 

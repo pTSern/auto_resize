@@ -8,12 +8,29 @@ function Refresh-SessionPath {
     $env:Path = ($parts -join ";")
 }
 
+function Broadcast-EnvironmentChange {
+    try {
+        if (-not ("AutoResize.Win32Env" -as [type])) {
+            Add-Type -Namespace "AutoResize" -Name "Win32Env" -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+"@
+        }
+        $result = [System.UIntPtr]::Zero
+        [void][AutoResize.Win32Env]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001a, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$result
+        )
+    } catch {}
+}
+
 function Ensure-DirectoryInPath {
     param(
         [Parameter(Mandatory = $true)][string]$Directory,
         [ValidateSet("Machine", "User")][string]$Scope = "User"
     )
-    if (-not (Test-Path $Directory)) { return }
+    if (-not (Test-Path -LiteralPath $Directory)) { return }
 
     $normalizedTarget = $Directory.TrimEnd('\')
 
@@ -30,9 +47,25 @@ function Ensure-DirectoryInPath {
         if ($entries -notcontains $normalizedTarget) {
             $newPath = if ([string]::IsNullOrWhiteSpace($existing)) { $Directory } else { "$($existing.TrimEnd(';'));$Directory" }
             [System.Environment]::SetEnvironmentVariable("Path", $newPath, $Scope)
+            Broadcast-EnvironmentChange
         }
     } catch {
         Write-Host "Warning: Could not persist '$Directory' to $Scope PATH: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Test-DirectoryWritable {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory) -or -not (Test-Path -LiteralPath $Directory)) {
+        return $false
+    }
+    $probePath = Join-Path $Directory (".auto_resize_write_test_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+        [System.IO.File]::WriteAllText($probePath, "")
+        Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
     }
 }
 
@@ -99,15 +132,131 @@ function Get-GlobalNpmPrefix {
 
 function Remove-DirectoryForce {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path $Path)) { return }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $existing = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $existing) { return }
+
+    if ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        cmd /c "rmdir `"$Path`"" 2>$null
+        return
+    }
+
     try {
-        Get-ChildItem -Path $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
             try { $_.Attributes = 'Normal' } catch {}
         }
-        Remove-Item -Path $Path -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
     } catch {}
-    if (Test-Path $Path) {
+    if (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) {
         cmd /c "rmdir /s /q `"$Path`"" 2>$null
+    }
+}
+
+function Get-AutoResizeInstallLocations {
+    param([string]$PrimaryPrefix = $null)
+
+    $rawDirs = @()
+    if (-not [string]::IsNullOrWhiteSpace($PrimaryPrefix)) { $rawDirs += $PrimaryPrefix }
+    if ($env:APPDATA) { $rawDirs += (Join-Path $env:APPDATA "npm") }
+    if ($env:ProgramFiles) { $rawDirs += (Join-Path $env:ProgramFiles "nodejs") }
+    if (${env:ProgramFiles(x86)}) { $rawDirs += (Join-Path ${env:ProgramFiles(x86)} "nodejs") }
+    if ($env:NVM_SYMLINK) { $rawDirs += $env:NVM_SYMLINK }
+    if ($env:NVM_HOME -and (Test-Path -LiteralPath $env:NVM_HOME)) {
+        Get-ChildItem -LiteralPath $env:NVM_HOME -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $rawDirs += $_.FullName
+        }
+    }
+
+    $pathEnvParts = @(
+        ([System.Environment]::GetEnvironmentVariable("Path", "Machine") -split ';'),
+        ([System.Environment]::GetEnvironmentVariable("Path", "User") -split ';'),
+        ($env:Path -split ';')
+    )
+    foreach ($entry in $pathEnvParts) {
+        if (-not [string]::IsNullOrWhiteSpace($entry)) {
+            $rawDirs += $entry.Trim()
+        }
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $locations = @()
+    $shimNames = @("auto-resize", "auto_resize", "rs", "srs", "rss", "rsh", "rsi")
+    $shimExts = @("", ".cmd", ".ps1", ".bat")
+
+    foreach ($d in $rawDirs) {
+        if ([string]::IsNullOrWhiteSpace($d)) { continue }
+        $cleanDir = $d.Trim().Trim('"').TrimEnd('\')
+        if ([string]::IsNullOrWhiteSpace($cleanDir)) { continue }
+        if (-not $seen.Add($cleanDir)) { continue }
+        if (-not (Test-Path -LiteralPath $cleanDir)) { continue }
+
+        $pkgPath = Join-Path $cleanDir "node_modules\auto-resize-video"
+        $hasPkg = [bool](Get-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinue)
+        $hasMatchingShim = $false
+
+        if (-not $hasPkg) {
+            foreach ($name in $shimNames) {
+                foreach ($ext in $shimExts) {
+                    $shimFile = Join-Path $cleanDir "$name$ext"
+                    $item = Get-Item -LiteralPath $shimFile -Force -ErrorAction SilentlyContinue
+                    if ($null -eq $item -or $item.PSIsContainer) { continue }
+                    $content = Get-Content -LiteralPath $shimFile -Raw -ErrorAction SilentlyContinue
+                    if ($content -and ($content -match 'auto-resize-video')) {
+                        $hasMatchingShim = $true
+                        break
+                    }
+                }
+                if ($hasMatchingShim) { break }
+            }
+        }
+
+        if ($hasPkg -or $hasMatchingShim) {
+            $locations += $cleanDir
+        }
+    }
+
+    return $locations
+}
+
+function Remove-AutoResizeFromDirectory {
+    param([Parameter(Mandatory = $true)][string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory) -or -not (Test-Path -LiteralPath $Directory)) {
+        return
+    }
+
+    $pkgDir = Join-Path $Directory "node_modules\auto-resize-video"
+    $pkgItem = Get-Item -LiteralPath $pkgDir -Force -ErrorAction SilentlyContinue
+    $hadPkg = ($null -ne $pkgItem)
+    if ($hadPkg) {
+        Write-Host "Cleaning previous auto-resize-video package in $Directory..." -ForegroundColor Gray
+        Remove-DirectoryForce -Path $pkgDir
+    }
+
+    $shimNames = @("auto-resize", "auto_resize", "rs", "srs", "rss", "rsh", "rsi")
+    $shimExts = @("", ".cmd", ".ps1", ".bat")
+    foreach ($name in $shimNames) {
+        foreach ($ext in $shimExts) {
+            $shimFile = Join-Path $Directory "$name$ext"
+            $item = Get-Item -LiteralPath $shimFile -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item -or $item.PSIsContainer) { continue }
+
+            $shouldRemove = $hadPkg
+            if (-not $shouldRemove) {
+                $content = Get-Content -LiteralPath $shimFile -Raw -ErrorAction SilentlyContinue
+                if ($content -and ($content -match 'auto-resize-video')) {
+                    $shouldRemove = $true
+                }
+            }
+
+            if ($shouldRemove) {
+                try {
+                    $item.Attributes = 'Normal'
+                    Remove-Item -LiteralPath $shimFile -Force -ErrorAction Stop
+                } catch {
+                    Write-Host "Warning: Could not remove stale shim '$shimFile': $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
     }
 }
 
@@ -183,41 +332,46 @@ function Install-GitGlobally {
     return $false
 }
 
-# 1. Elevate to Administrator only when the work actually needs it:
-#    installing Node.js, installing Git globally, or writing into a global npm prefix the user cannot write to.
+# 1. Elevate to Administrator when needed:
+#    installing Node.js, installing Git globally, writing to protected npm prefix, or cleaning stale installs in protected PATH dirs.
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $nodeInstalled = [bool](Get-Command node -ErrorAction SilentlyContinue)
 $gitInstalled = Test-GitAvailable -IsAdmin $isAdmin
 
 $npmPrefix = if ($nodeInstalled) { Get-GlobalNpmPrefix -NpmCommand "npm" } else { $null }
-$prefixWritable = $false
-if ($npmPrefix -and (Test-Path $npmPrefix)) {
-    $probePath = Join-Path $npmPrefix ".auto_resize_write_test"
-    try {
-        [System.IO.File]::WriteAllText($probePath, "")
-        Remove-Item $probePath -Force
-        $prefixWritable = $true
-    } catch {}
+$prefixWritable = Test-DirectoryWritable -Directory $npmPrefix
+
+$staleLocations = Get-AutoResizeInstallLocations -PrimaryPrefix $npmPrefix
+$hasProtectedStaleLocation = $false
+foreach ($loc in $staleLocations) {
+    if (-not (Test-DirectoryWritable -Directory $loc)) {
+        $hasProtectedStaleLocation = $true
+        break
+    }
 }
 
-$needsElevation = (-not $isAdmin) -and ((-not $nodeInstalled) -or (-not $gitInstalled) -or (-not $prefixWritable))
+$needsElevation = (-not $isAdmin) -and ((-not $nodeInstalled) -or (-not $gitInstalled) -or (-not $prefixWritable) -or $hasProtectedStaleLocation)
 if ($needsElevation) {
-    Write-Host "This installation needs Administrator rights (Node.js/Git install or protected npm prefix)." -ForegroundColor Yellow
+    Write-Host "This installation needs Administrator rights (Node.js/Git install, protected npm prefix, or stale global cleanup)." -ForegroundColor Yellow
     Write-Host "Requesting elevation..." -ForegroundColor Yellow
     
-    # Resolve script path. If run via iex, we download the script to a temp file first.
+    # Resolve script path. If run via iex, download latest installer to a temp file first.
     $scriptPath = $PSCommandPath
     if (-not $scriptPath) {
         $scriptPath = Join-Path $env:TEMP "install_auto_resize.ps1"
         Write-Host "Downloading installer to temporary file: $scriptPath" -ForegroundColor Gray
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/pTSern/auto_resize/master/install.ps1" -OutFile $scriptPath -UseBasicParsing
+        $url = "https://raw.githubusercontent.com/pTSern/auto_resize/master/install.ps1?ts=" + [DateTime]::UtcNow.Ticks
+        Invoke-WebRequest -Uri $url -Headers @{ "Cache-Control" = "no-cache" } -OutFile $scriptPath -UseBasicParsing
     }
     
     # Quote $scriptPath explicitly so spaces in paths (e.g. "Wild Boar PC") are preserved in Windows PowerShell 5.1
     Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"" -Verb RunAs
     Exit
 }
+
+$tempDir = $null
+$originalLocation = (Get-Location).Path
 
 # Wrap the installation process in a try/catch to display errors and keep the window open if something fails
 try {
@@ -294,8 +448,11 @@ try {
     }
 
     # 4. Check Git (install globally if missing) and fetch repository from GitHub (ZIP fallback if Git fails)
-    $tempDir = Join-Path $env:TEMP "auto_resize_source"
-    Remove-DirectoryForce -Path $tempDir
+    # Clean any legacy auto_resize_source dir and use a fresh unique temp dir so stale files can never persist
+    $legacyTempDir = Join-Path $env:TEMP "auto_resize_source"
+    Remove-DirectoryForce -Path $legacyTempDir
+
+    $tempDir = Join-Path $env:TEMP ("auto_resize_source_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     $gitAvailable = Test-GitAvailable -IsAdmin $isAdmin
@@ -313,37 +470,35 @@ try {
     }
 
     $sourceReady = $false
+    $commitSha = $null
     if ($gitAvailable) {
-        Write-Host "Cloning repository via Git..." -ForegroundColor Cyan
+        Write-Host "Cloning latest repository via Git..." -ForegroundColor Cyan
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & git clone https://github.com/pTSern/auto_resize.git "$tempDir"
+        & git clone --depth 1 https://github.com/pTSern/auto_resize.git "$tempDir"
         $cloneExit = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-
         if ($cloneExit -eq 0 -and (Test-Path (Join-Path $tempDir "package.json"))) {
+            $commitSha = (@(& git -C "$tempDir" rev-parse --short HEAD 2>$null) | Select-Object -First 1)
             $sourceReady = $true
         } else {
             Write-Host "Warning: git clone failed (exit code $cloneExit). Falling back to ZIP download..." -ForegroundColor Yellow
             Remove-DirectoryForce -Path $tempDir
             New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
         }
+        $ErrorActionPreference = $prevEap
     }
 
     if (-not $sourceReady) {
         Write-Host "Downloading ZIP archive from GitHub..." -ForegroundColor Cyan
-        $zipPath = Join-Path $env:TEMP "auto_resize.zip"
-        if (Test-Path $zipPath) {
-            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-        }
+        $zipPath = Join-Path $env:TEMP ("auto_resize_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
+        $cacheBust = [DateTime]::UtcNow.Ticks
         
-        # Download the master branch archive. If it fails, try main branch.
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -Uri "https://github.com/pTSern/auto_resize/archive/refs/heads/master.zip" -OutFile $zipPath -UseBasicParsing
+            Invoke-WebRequest -Uri "https://github.com/pTSern/auto_resize/archive/refs/heads/master.zip?ts=$cacheBust" -Headers @{ "Cache-Control" = "no-cache" } -OutFile $zipPath -UseBasicParsing
         } catch {
             Write-Host "Master branch not found, trying main branch ZIP..." -ForegroundColor Yellow
-            Invoke-WebRequest -Uri "https://github.com/pTSern/auto_resize/archive/refs/heads/main.zip" -OutFile $zipPath -UseBasicParsing
+            Invoke-WebRequest -Uri "https://github.com/pTSern/auto_resize/archive/refs/heads/main.zip?ts=$cacheBust" -Headers @{ "Cache-Control" = "no-cache" } -OutFile $zipPath -UseBasicParsing
         }
         
         Write-Host "Extracting ZIP package..." -ForegroundColor Cyan
@@ -368,7 +523,6 @@ try {
     # Ensure npm command is resolved in the refreshed path
     $npmCmd = "npm"
     if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-        # If path hasn't refreshed in memory properly, look in typical installation path
         $npmPath = Join-Path $env:ProgramFiles "nodejs\npm.cmd"
         if (Test-Path $npmPath) {
             $npmCmd = $npmPath
@@ -382,14 +536,17 @@ try {
         Write-Host "No previous installation found. Installing commands (rs, srs, rss, rsh, rsi)..." -ForegroundColor Cyan
     }
 
-    # Resolve global npm prefix before installing so we can clean stale symlinks/junctions
+    # Resolve global npm prefix before installing so we can clean stale symlinks/junctions/shims
     $shimDir = Get-GlobalNpmPrefix -NpmCommand $npmCmd
     if (-not $shimDir) {
         throw New-Object System.Exception("Could not resolve global npm prefix directory.")
     }
 
     $nodeCmd = "node"
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    $nodeCmdInfo = Get-Command node -ErrorAction SilentlyContinue
+    if ($nodeCmdInfo -and $nodeCmdInfo.Source) {
+        $nodeCmd = $nodeCmdInfo.Source
+    } else {
         $nodePath = Join-Path $env:ProgramFiles "nodejs\node.exe"
         if (Test-Path $nodePath) {
             $nodeCmd = $nodePath
@@ -432,20 +589,17 @@ try {
             throw New-Object System.Exception("npm pack did not produce a .tgz archive in $tempDir")
         }
 
-        # Remove any stale global package folder or legacy symlink/junction cleanly before installing
-        $existingPkgDir = Join-Path $shimDir "node_modules\auto-resize-video"
-        if (Test-Path $existingPkgDir) {
-            $pkgItem = Get-Item -Path $existingPkgDir -Force -ErrorAction SilentlyContinue
-            if ($pkgItem -and ($pkgItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-                # ReparsePoint (junction/symlink): rmdir unlinks only the junction, never its target
-                cmd /c "rmdir `"$existingPkgDir`"" 2>$null
-            } else {
-                Remove-DirectoryForce -Path $existingPkgDir
-            }
+        # Clean stale auto-resize-video packages, junctions, and shims across ALL discovered PATH/npm prefixes
+        $allLocations = Get-AutoResizeInstallLocations -PrimaryPrefix $shimDir
+        foreach ($loc in $allLocations) {
+            Remove-AutoResizeFromDirectory -Directory $loc
         }
 
-        Write-Host "Installing command globally..." -ForegroundColor Gray
-        & $npmCmd install -g "$tarballPath"
+        # Run npm uninstall -g defensively to clear npm metadata before clean force install
+        & $npmCmd uninstall -g auto-resize-video 2>$null | Out-Null
+
+        Write-Host "Installing command globally in $shimDir..." -ForegroundColor Gray
+        & $npmCmd install -g --force "$tarballPath"
         if ($LASTEXITCODE -ne 0) {
             throw New-Object System.Exception("npm install -g failed with exit code $LASTEXITCODE")
         }
@@ -466,7 +620,49 @@ try {
     if ($missingShims.Count -gt 0) {
         throw New-Object System.Exception("Command shims were not installed: $($missingShims -join ', ') in $shimDir")
     }
-    Write-Host "Command shims updated in $shimDir" -ForegroundColor Green
+
+    $installedPkgDir = Join-Path $shimDir "node_modules\auto-resize-video"
+    $installedPkgItem = Get-Item -LiteralPath $installedPkgDir -Force -ErrorAction SilentlyContinue
+    if (-not $installedPkgItem -or ($installedPkgItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw New-Object System.Exception("Global package directory missing or invalid reparse point at '$installedPkgDir'")
+    }
+    $installedSrsJs = Join-Path $installedPkgDir "dist\srs.js"
+    if (-not (Test-Path -LiteralPath $installedSrsJs)) {
+        throw New-Object System.Exception("Compiled entry '$installedSrsJs' missing after global install.")
+    }
+
+    # Generate explicit .bat fallback launchers in $shimDir (e.g. srs.bat for Win+R / CMD / Windows Search)
+    Write-Host "Creating .bat launchers in $shimDir..." -ForegroundColor Gray
+    $batMap = @{
+        "auto-resize" = "dist\cli.js"
+        "auto_resize" = "dist\cli.js"
+        "rs"          = "dist\cli.js"
+        "srs"         = "dist\srs.js"
+        "rss"         = "dist\setting.js"
+        "rsh"         = "dist\rsh.js"
+        "rsi"         = "dist\rsi.js"
+    }
+    $nodeExeInPrefix = Join-Path $shimDir "node.exe"
+    $fallbackNodeCmd = if (Test-Path -LiteralPath $nodeExeInPrefix) { $nodeExeInPrefix } elseif ($nodeCmd -ne "node") { $nodeCmd } else { "node" }
+    foreach ($cmdName in $batMap.Keys) {
+        $entryRel = $batMap[$cmdName]
+        $batPath = Join-Path $shimDir "$cmdName.bat"
+        $batLines = @(
+            '@echo off',
+            'setlocal',
+            ('set "SCRIPT=%~dp0node_modules\auto-resize-video\' + $entryRel + '"'),
+            'if exist "%~dp0node.exe" (',
+            '  "%~dp0node.exe" "%SCRIPT%" %*',
+            (') else if exist "' + $fallbackNodeCmd + '" ('),
+            ('  "' + $fallbackNodeCmd + '" "%SCRIPT%" %*'),
+            ') else (',
+            '  node "%SCRIPT%" %*',
+            ')',
+            'endlocal & exit /b %ERRORLEVEL%'
+        )
+        [System.IO.File]::WriteAllText($batPath, ($batLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    Write-Host "Command shims & .bat launchers updated in $shimDir" -ForegroundColor Green
 
     # Ensure ffmpeg-static binary was downloaded (npm 11+ allow-scripts may skip ffmpeg-static's install.js)
     $ffmpegCandidateDirs = @(
@@ -498,17 +694,19 @@ try {
     # Ensure the global npm shim directory is on PATH so commands work in every terminal
     $pathScope = if ($isAdmin -and ($shimDir -like "$env:ProgramFiles*")) { "Machine" } else { "User" }
     Ensure-DirectoryInPath -Directory $shimDir -Scope $pathScope
+    Refresh-SessionPath
 
     Write-Host "Creating Start Menu shortcuts for Windows Search..." -ForegroundColor Gray
     try {
         $programsPath = [System.IO.Path]::Combine($env:APPDATA, "Microsoft\Windows\Start Menu\Programs")
         if (Test-Path $programsPath) {
             $wsh = New-Object -ComObject WScript.Shell
+            $escapedShimDir = $shimDir.Replace("'", "''")
             
             # 1. Shortcut for srs (Select Resize)
             $srsShortcut = $wsh.CreateShortcut([System.IO.Path]::Combine($programsPath, "Select Resize (srs).lnk"))
             $srsShortcut.TargetPath = "powershell.exe"
-            $srsShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command srs"
+            $srsShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"& '$escapedShimDir\srs.bat'`""
             $srsShortcut.Description = "Open Select Resize Dialog Picker"
             $srsShortcut.WorkingDirectory = $env:USERPROFILE
             $srsShortcut.Save()
@@ -516,7 +714,7 @@ try {
             # 2. Shortcut for rss (Resize Settings)
             $rssShortcut = $wsh.CreateShortcut([System.IO.Path]::Combine($programsPath, "Resize Settings (rss).lnk"))
             $rssShortcut.TargetPath = "powershell.exe"
-            $rssShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command rss"
+            $rssShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"& '$escapedShimDir\rss.bat'`""
             $rssShortcut.Description = "Manage Auto-Resize Target Resolutions"
             $rssShortcut.WorkingDirectory = $env:USERPROFILE
             $rssShortcut.Save()
@@ -524,7 +722,7 @@ try {
             # 3. Shortcut for rsh (Resize Help)
             $rshShortcut = $wsh.CreateShortcut([System.IO.Path]::Combine($programsPath, "Resize Help (rsh).lnk"))
             $rshShortcut.TargetPath = "powershell.exe"
-            $rshShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -Command rsh"
+            $rshShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -Command `"& '$escapedShimDir\rsh.bat'`""
             $rshShortcut.Description = "Show Auto-Resize User Guide"
             $rshShortcut.WorkingDirectory = $env:USERPROFILE
             $rshShortcut.Save()
@@ -532,7 +730,7 @@ try {
             # 4. Shortcut for rsi (Resize Install)
             $rsiShortcut = $wsh.CreateShortcut([System.IO.Path]::Combine($programsPath, "Resize Install (rsi).lnk"))
             $rsiShortcut.TargetPath = "powershell.exe"
-            $rsiShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command rsi"
+            $rsiShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"& '$escapedShimDir\rsi.bat'`""
             $rsiShortcut.Description = "Run Auto-Resize Installer / Updater"
             $rsiShortcut.WorkingDirectory = $env:USERPROFILE
             $rsiShortcut.Save()
@@ -540,7 +738,7 @@ try {
             # 5. Shortcut for rs (Auto Resize)
             $rsShortcut = $wsh.CreateShortcut([System.IO.Path]::Combine($programsPath, "Auto Resize (rs).lnk"))
             $rsShortcut.TargetPath = "powershell.exe"
-            $rsShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -Command rs"
+            $rsShortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -Command `"& '$escapedShimDir\rs.bat'`""
             $rsShortcut.Description = "Run Auto-Resize Processing Engine"
             $rsShortcut.WorkingDirectory = $env:USERPROFILE
             $rsShortcut.Save()
@@ -549,19 +747,47 @@ try {
         Write-Host "Warning: Could not create Start Menu shortcuts: $_" -ForegroundColor Yellow
     }
 
-    $installedVersion = (Get-Content (Join-Path $tempDir "package.json") -Raw | ConvertFrom-Json).version
+    # Verify PATH resolution for srs so shadowing by another folder is caught immediately
+    $resolvedSrsCmds = @(Get-Command srs -All -ErrorAction SilentlyContinue)
+    $primarySrs = $resolvedSrsCmds | Select-Object -First 1
+    if ($primarySrs -and $primarySrs.Source) {
+        $primaryDir = (Split-Path $primarySrs.Source -Parent).TrimEnd('\')
+        if ($primaryDir -ne $shimDir.TrimEnd('\')) {
+            Write-Host "[WARNING] 'srs' currently resolves to '$($primarySrs.Source)' instead of '$shimDir'!" -ForegroundColor Red
+            Write-Host "          Check your PATH or remove the older copy at '$($primarySrs.Source)'." -ForegroundColor Yellow
+        }
+    }
+
+    $srsJsContent = Get-Content -LiteralPath $installedSrsJs -Raw -ErrorAction SilentlyContinue
+    if (-not ($srsJsContent -match 'sleepAfterCountdown')) {
+        Write-Host "[WARNING] Installed '$installedSrsJs' does not appear to contain auto-sleep support!" -ForegroundColor Yellow
+    }
+
+    $installedVersion = (Get-Content (Join-Path $installedPkgDir "package.json") -Raw | ConvertFrom-Json).version
+    $versionLabel = if ($commitSha) { "v$installedVersion ($commitSha)" } else { "v$installedVersion" }
     Write-Host "====================================================" -ForegroundColor Green
-    Write-Host " SUCCESS: Installation complete! (v$installedVersion)" -ForegroundColor Green
-    Write-Host " Use it anywhere in your terminal:" -ForegroundColor Green
-    Write-Host "   auto_resize <video_path> (Or 'rs')" -ForegroundColor Yellow
-    Write-Host "   srs (To open the File browser popup dialog)" -ForegroundColor Yellow
-    Write-Host "   rss (To manage custom target dimensions)" -ForegroundColor Yellow
-    Write-Host "   rsh (To view the Vietnamese user guide)" -ForegroundColor Yellow
+    Write-Host " SUCCESS: Installation complete! $versionLabel" -ForegroundColor Green
+    Write-Host " Installed in: $shimDir" -ForegroundColor Green
+    Write-Host " Use it anywhere in your terminal or Windows Search:" -ForegroundColor Green
+    Write-Host "   auto_resize <video_path> (Or 'rs' / 'rs.bat')" -ForegroundColor Yellow
+    Write-Host "   srs / srs.bat (Open the File browser popup dialog)" -ForegroundColor Yellow
+    Write-Host "   rss / rss.bat (Manage custom target dimensions)" -ForegroundColor Yellow
+    Write-Host "   rsh / rsh.bat (View the Vietnamese user guide)" -ForegroundColor Yellow
     Write-Host "====================================================" -ForegroundColor Green
 
 } catch {
     Write-Host "`n[FATAL ERROR] Installation failed!" -ForegroundColor Red
     Write-Host $_.Exception.Message -ForegroundColor Red
+} finally {
+    try { Set-Location $originalLocation } catch {}
+    if ($tempDir) {
+        $parentTemp = Split-Path $tempDir -Parent
+        if ($parentTemp -and (Split-Path $parentTemp -Leaf) -like "auto_resize_source_*") {
+            Remove-DirectoryForce -Path $parentTemp
+        } else {
+            Remove-DirectoryForce -Path $tempDir
+        }
+    }
 }
 
 Write-Host "`nPress any key to close..." -ForegroundColor Gray
